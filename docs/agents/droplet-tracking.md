@@ -36,7 +36,11 @@ You are given the folder path (and optionally a config path) in the request.
 6. Report, per video: frames processed, detections, tracks, median diameter (px), and every check
    below with its value and pass/fail. Give the path of each `qc_report.json`.
 
-## Checks (provisional thresholds; report the value even when it passes)
+## Checks (report the value even when it passes)
+
+Thresholds are calibrated on the existing tracks for videos 2 and 3 of "confined droplets 2"
+(observed values in brackets). They hold for this folder; a folder with another droplet size or
+spacing needs its own calibration.
 
 Against a reference run, when one exists:
 - `new_detections_matched_fraction` and `reference_detections_matched_fraction` >= 0.99
@@ -44,13 +48,16 @@ Against a reference run, when one exists:
   `reference_tracks_spanning_multiple_new_tracks` are each under 1% of the track count
 
 Always:
-- `interior_birth_fraction` and `interior_death_fraction` <= 0.02 (tracks should start at the inlet
-  and end at the outlet; note droplet breakup at the junction legitimately creates interior births)
-- `gap_frame_fraction` <= 0.01
-- `short_track_fraction` <= 0.02
-- `merged_detection_fraction` <= 0.02 (touching droplets left unsplit)
-- `step_px_per_frame_p99` is below `tracking.max_assignment_speed_px_per_frame` with margin; if it
-  is within 20% of the gate, say that fast droplets are probably being dropped.
+- `median_equivalent_diameter_px` within 10% of 22.4 [22.4, 22.4]
+- `area_cv` <= 0.12 [0.074, 0.074]
+- `merged_detection_fraction` <= 0.01 [0, 0] (touching droplets left unsplit)
+- `fragment_detection_fraction` <= 0.02 [0.008, 0.008]
+- `short_track_fraction` <= 0.04 [0.024, 0.015]
+- `gap_frame_fraction` <= 0.01 [0.003, 0.004]
+- `interior_birth_fraction` <= 0.03 [0.019, 0.018] and `interior_death_fraction` <= 0.02
+  [0.007, 0.000] (tracks should start at the inlet and end at the outlet)
+- `step_px_per_frame_p99` <= 0.7 x `tracking.max_assignment_speed_px_per_frame` [11.7 and 10.8
+  against a gate of 20]. Above that, fast droplets are probably being dropped by the speed gate.
 
 A failed check is a finding to report with its number, not something to fix by editing thresholds,
 parameters, or the QC code.
