@@ -16,6 +16,10 @@ from src.detection_tracking.configs.settings import BackgroundConfig, DropletDet
 
 EFD_ORDER = 3
 _EFD_SMOOTHING_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+# Margin (px) kept around a droplet's bounding box when its mask is smoothed on a crop.
+# The 7x7 open+close reaches 3 px beyond the box, and a pixel's result depends on neighbours
+# up to 3 px further out, so any margin >= 7 gives the same result as smoothing the full frame.
+_EFD_CROP_MARGIN_PX = 8
 
 
 @dataclass(frozen=True)
@@ -86,6 +90,35 @@ class ConnectedComponentDropletDetector:
         frame_id: int,
         background_gray: np.ndarray,
     ) -> DetectionResult:
+        cropped_frame, binary, cleaned_bool, label_image, detections = self._detect_core(
+            frame_bgr, frame_id, background_gray
+        )
+        debug_frame = self._render_debug_frame(cropped_frame, detections)
+
+        return DetectionResult(
+            detections=detections,
+            binary_mask=binary,
+            filled_mask=(cleaned_bool.astype(np.uint8) * 255),
+            labels=label_image.astype(np.int32),
+            debug_frame=debug_frame,
+            cropped_frame=cropped_frame,
+        )
+
+    def detect_features(
+        self,
+        frame_bgr: np.ndarray,
+        frame_id: int,
+        background_gray: np.ndarray,
+    ) -> pd.DataFrame:
+        """Same detections table as detect(), without building the preview/debug images."""
+        return self._detect_core(frame_bgr, frame_id, background_gray)[4]
+
+    def _detect_core(
+        self,
+        frame_bgr: np.ndarray,
+        frame_id: int,
+        background_gray: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, pd.DataFrame]:
         cropped_frame = self._crop_frame(frame_bgr)
         gray_frame = cv2.cvtColor(cropped_frame, cv2.COLOR_BGR2GRAY)
 
@@ -121,16 +154,7 @@ class ConnectedComponentDropletDetector:
             label_image = measure.label(cleaned_bool)
 
         detections = self._extract_features(label_image, frame_id)
-        debug_frame = self._render_debug_frame(cropped_frame, detections)
-
-        return DetectionResult(
-            detections=detections,
-            binary_mask=binary,
-            filled_mask=(cleaned_bool.astype(np.uint8) * 255),
-            labels=label_image.astype(np.int32),
-            debug_frame=debug_frame,
-            cropped_frame=cropped_frame,
-        )
+        return cropped_frame, binary, cleaned_bool, label_image, detections
 
     def _crop_frame(self, frame_bgr: np.ndarray) -> np.ndarray:
         if self.config.crop_bottom_px > 0 and self.config.crop_bottom_px < frame_bgr.shape[0]:
@@ -142,11 +166,9 @@ class ConnectedComponentDropletDetector:
         if labeled.max() == 0:
             return np.zeros_like(mask_bool, dtype=bool)
 
-        cleaned = np.zeros_like(mask_bool, dtype=bool)
-        for region in measure.regionprops(labeled):
-            if region.area >= min_area:
-                cleaned[labeled == region.label] = True
-        return cleaned
+        keep = np.bincount(labeled.ravel()) >= min_area
+        keep[0] = False
+        return keep[labeled]
 
     def _fill_holes_with_temporary_border(self, mask_bool: np.ndarray) -> np.ndarray:
         if mask_bool.size == 0:
@@ -159,7 +181,24 @@ class ConnectedComponentDropletDetector:
         augmented_mask[0, :] = True
         augmented_mask[-1, :] = True
 
-        filled = binary_fill_holes(augmented_mask)
+        if mask_bool.ndim == 2 and min(mask_bool.shape) >= 3:
+            # Same result as scipy's binary_fill_holes (background is 4-connected and counts as
+            # "outside" when it reaches the frame edge), computed with one connected-components pass.
+            _, background_labels = cv2.connectedComponents(
+                (~augmented_mask).astype(np.uint8), connectivity=4
+            )
+            reaches_edge = np.zeros(int(background_labels.max()) + 1, dtype=bool)
+            for edge in (
+                background_labels[0, :],
+                background_labels[-1, :],
+                background_labels[:, 0],
+                background_labels[:, -1],
+            ):
+                reaches_edge[edge] = True
+            reaches_edge[0] = False
+            filled = ~reaches_edge[background_labels]
+        else:
+            filled = binary_fill_holes(augmented_mask)
 
         filled[0, :] = top_row
         filled[-1, :] = bottom_row
@@ -238,30 +277,42 @@ class ConnectedComponentDropletDetector:
         output_labels = np.zeros_like(connected_components, dtype=np.int32)
         next_label = 1
 
+        # Each component is processed on its bounding box only; the result is the same as
+        # running on the full frame because nothing outside the component's mask is touched.
         for component in measure.regionprops(connected_components):
-            component_mask = connected_components == component.label
-            component_markers = np.where(component_mask, prefill_hole_markers, 0).astype(np.int32)
+            box = component.slice
+            component_mask = connected_components[box] == component.label
+            component_markers = np.where(component_mask, prefill_hole_markers[box], 0).astype(np.int32)
 
             if component_markers.max() > 0:
                 local_labels = segmentation.watershed(
-                    -dist,
+                    -dist[box],
                     component_markers,
                     mask=component_mask,
                 )
             else:
-                local_labels = self._segment_with_watershed_fallback(dist, component_mask)
+                local_labels = self._segment_with_watershed_fallback(dist, component_mask, box)
 
+            output_box = output_labels[box]
             for local_label in np.unique(local_labels):
                 if local_label == 0:
                     continue
-                output_labels[local_labels == local_label] = next_label
+                output_box[local_labels == local_label] = next_label
                 next_label += 1
 
         return output_labels
 
-    def _segment_with_watershed_fallback(self, dist: np.ndarray, mask_bool: np.ndarray) -> np.ndarray:
+    def _segment_with_watershed_fallback(
+        self,
+        dist: np.ndarray,
+        mask_bool: np.ndarray,
+        box: tuple[slice, slice] | None = None,
+    ) -> np.ndarray:
+        """Split one object. `mask_bool` covers `box` of the frame (the whole frame if box is None)."""
+        if box is None:
+            box = (slice(0, dist.shape[0]), slice(0, dist.shape[1]))
         fallback_distance = max(1, self.config.fallback_watershed_min_distance)
-        label_image = self._watershed_local_split(dist, mask_bool, fallback_distance)
+        label_image = self._watershed_local_split(dist, mask_bool, fallback_distance, box)
         if label_image.max() <= 1:
             return measure.label(mask_bool)
         return label_image
@@ -283,18 +334,22 @@ class ConnectedComponentDropletDetector:
             if region.area <= self.config.merged_area_ratio * median_area:
                 continue
 
-            object_mask = label_image == region.label
+            box = region.slice
+            object_mask = label_image[box] == region.label
             if not np.any(object_mask):
                 continue
 
-            local_labels = self._watershed_local_split(dist, object_mask, self.config.fallback_watershed_min_distance)
+            local_labels = self._watershed_local_split(
+                dist, object_mask, self.config.fallback_watershed_min_distance, box
+            )
             n_splits = int(local_labels.max())
             if n_splits <= 1 or n_splits > self.config.max_split_objects:
                 continue
 
-            output_labels[object_mask] = 0
-            local_labels = np.where(local_labels > 0, local_labels + next_label, 0)
-            output_labels = np.where(local_labels > 0, local_labels, output_labels)
+            output_box = output_labels[box]
+            output_box[object_mask] = 0
+            split_pixels = local_labels > 0
+            output_box[split_pixels] = local_labels[split_pixels] + next_label
             next_label = int(output_labels.max())
 
         return output_labels
@@ -304,39 +359,85 @@ class ConnectedComponentDropletDetector:
         dist: np.ndarray,
         mask_bool: np.ndarray,
         min_distance: int,
+        box: tuple[slice, slice] | None = None,
     ) -> np.ndarray:
+        """Watershed-split one object on its bounding box.
+
+        `mask_bool` is the object's mask over `box` of the frame (the whole frame if box is None)
+        and the returned labels cover the same box. The result equals running on the full frame.
+        The one thing a crop would change is peak_local_max's default border exclusion, which
+        ignores the object's pixels within `min_distance` of the FRAME edge when it picks the
+        region to search; that is reproduced here explicitly.
+        """
+        if box is None:
+            box = (slice(0, dist.shape[0]), slice(0, dist.shape[1]))
         if not np.any(mask_bool):
             return np.zeros_like(mask_bool, dtype=np.int32)
 
-        local_dist = dist.copy()
+        local_dist = dist[box].copy()
         local_dist[~mask_bool] = 0
-        coordinates = feature.peak_local_max(
-            local_dist,
-            min_distance=min_distance,
-            labels=mask_bool.astype(np.uint8),
-        )
 
-        markers = np.zeros(dist.shape, dtype=np.int32)
+        coordinates = np.empty((0, 2), dtype=int)
+        searchable = mask_bool.copy()
+        if min_distance > 0:
+            frame_rows, frame_cols = dist.shape
+            rows = np.arange(box[0].start, box[0].stop)
+            cols = np.arange(box[1].start, box[1].stop)
+            searchable[(rows < min_distance) | (rows >= frame_rows - min_distance), :] = False
+            searchable[:, (cols < min_distance) | (cols >= frame_cols - min_distance)] = False
+        if np.any(searchable):
+            row_hits = np.flatnonzero(searchable.any(axis=1))
+            col_hits = np.flatnonzero(searchable.any(axis=0))
+            roi = (
+                slice(int(row_hits[0]), int(row_hits[-1]) + 1),
+                slice(int(col_hits[0]), int(col_hits[-1]) + 1),
+            )
+            coordinates = feature.peak_local_max(
+                local_dist[roi],
+                min_distance=min_distance,
+                labels=mask_bool[roi].astype(np.uint8),
+                exclude_border=False,
+                threshold_abs=0.0,
+            )
+            coordinates = coordinates + np.array([roi[0].start, roi[1].start])
+
+        markers = np.zeros(mask_bool.shape, dtype=np.int32)
         for marker_id, (row, col) in enumerate(coordinates, start=1):
             markers[row, col] = marker_id
 
         if markers.max() == 0:
-            return np.zeros_like(dist, dtype=np.int32)
+            return np.zeros(mask_bool.shape, dtype=np.int32)
 
         return segmentation.watershed(-local_dist, markers, mask=mask_bool)
 
     @staticmethod
-    def _compute_efd_coefficients(label_image: np.ndarray, label_value: int) -> dict[str, float]:
+    def _compute_efd_coefficients(
+        label_image: np.ndarray,
+        label_value: int,
+        bbox: tuple[int, int, int, int] | None = None,
+    ) -> dict[str, float]:
         """Fit an order-3 elliptic Fourier descriptor to a droplet's smoothed boundary.
 
         Smoothing (7x7 open+close) is applied before contour extraction because the raw
         watershed boundary can carry a spurious thin "finger" where a touching neighbor's
         pixels get mis-assigned during a collision; low-order EFD alone already suppresses
-        this, and smoothing first makes the fit slightly cleaner still. Fit directly on the
-        full-frame label mask (not a bbox-local crop) to avoid re-introducing a coordinate
-        offset bug hit earlier when doing this same extraction manually.
+        this, and smoothing first makes the fit slightly cleaner still.
+
+        When `bbox` (min_row, min_col, max_row, max_col) is given, the mask is built and
+        smoothed on that box plus a margin instead of the full frame, and the contour is shifted
+        back to full-frame coordinates BEFORE the fit. Forgetting that shift is the coordinate
+        offset bug hit earlier; tests/test_detection_fast_equivalence.py guards it.
         """
         nan_result = {name: float("nan") for name in schema.EFD_COLUMNS}
+
+        row_offset = col_offset = 0
+        if bbox is not None:
+            row_offset = max(0, bbox[0] - _EFD_CROP_MARGIN_PX)
+            col_offset = max(0, bbox[1] - _EFD_CROP_MARGIN_PX)
+            label_image = label_image[
+                row_offset : bbox[2] + _EFD_CROP_MARGIN_PX,
+                col_offset : bbox[3] + _EFD_CROP_MARGIN_PX,
+            ]
 
         mask = (label_image == label_value).astype(np.uint8)
         smoothed = cv2.morphologyEx(mask, cv2.MORPH_OPEN, _EFD_SMOOTHING_KERNEL)
@@ -352,6 +453,7 @@ class ConnectedComponentDropletDetector:
         if not contours:
             return nan_result
         contour = max(contours, key=cv2.contourArea).reshape(-1, 2).astype(float)
+        contour += (col_offset, row_offset)  # contour points are (x, y) = (col, row)
         if len(contour) < 2 * EFD_ORDER + 1:
             return nan_result
 
@@ -389,7 +491,7 @@ class ConnectedComponentDropletDetector:
             aspect_ratio = float(width / height) if height > 0 else float("nan")
             equivalent_radius = math.sqrt(area / math.pi) if area > 0 else 0.0
             solidity = float(region.solidity) if hasattr(region, "solidity") else float("nan")
-            efd_features = self._compute_efd_coefficients(label_image, region.label)
+            efd_features = self._compute_efd_coefficients(label_image, region.label, region.bbox)
 
             rows.append(
                 {

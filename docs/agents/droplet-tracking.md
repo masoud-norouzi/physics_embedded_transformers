@@ -18,6 +18,13 @@ You are given the folder path (and optionally a config path) in the request.
   folder and do not change detection or tracking parameters. If the QC checks fail, stop and report
   the numbers; do not tune.
 - Always pass `--no-live-preview`.
+- Full runs detect on several CPU cores automatically (`--workers 0`, the default); runs under 1000
+  frames use one. The output does not depend on the worker count. Results are appended to
+  `*.partial.csv` every 5000 frames and those files are removed after a clean finish; if a run is
+  interrupted, report that the partial files exist instead of deleting them.
+- The first time a new experiment folder is processed, run
+  `python scripts/detection/verify_fast_detector.py --config <cfg> --video-path <video> --frames 300`
+  on one of its videos. It must print `IDENTICAL`. If it prints `MISMATCH`, stop and report it.
 
 ## Steps
 

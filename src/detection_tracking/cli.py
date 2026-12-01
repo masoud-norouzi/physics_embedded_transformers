@@ -2,11 +2,15 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import time
 
 import cv2
+import pandas as pd
 
 from src.detection_tracking.configs.settings import DEFAULT_CONFIG, load_pipeline_config
+from src.detection_tracking import schema
 from src.detection_tracking.detection import BackgroundModel, ConnectedComponentDropletDetector
+from src.detection_tracking.detection.parallel import iter_detections_parallel, resolve_worker_count
 from src.detection_tracking.io import save_detection_csvs
 from src.detection_tracking.preview import make_preview_frame
 from src.detection_tracking.tracking import DropletTracker
@@ -79,7 +83,39 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         dest="full_csv_export",
         help="Disable CSV export.",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=0,
+        help="Processes used for detection. 0 (default) = automatic: 1 for runs under 1000 frames, "
+        "otherwise all CPU cores but one (at most 8). The output does not depend on this value. "
+        "The live preview always uses 1.",
+    )
+    parser.add_argument(
+        "--checkpoint-every",
+        type=int,
+        default=5000,
+        help="Append results to *.partial.csv every this many frames, so an interrupted run keeps "
+        "what it had. The partial files are removed once the final CSVs are written. 0 disables.",
+    )
     return parser.parse_args(argv)
+
+
+PARTIAL_SUFFIX = ".partial.csv"
+
+
+def _partial_paths(output_dir: Path) -> tuple[Path, Path]:
+    return (
+        output_dir / (Path(schema.ALL_FRAME_FEATURES_CSV).stem + PARTIAL_SUFFIX),
+        output_dir / (Path(schema.TRACKED_FEATURES_CSV).stem + PARTIAL_SUFFIX),
+    )
+
+
+def _append_checkpoint(path: Path, frames: list[pd.DataFrame]) -> None:
+    frames = [frame for frame in frames if not frame.empty]
+    if not frames:
+        return
+    pd.concat(frames, ignore_index=True).to_csv(path, mode="a", header=not path.exists(), index=False)
 
 
 def find_video(raw_video_dir: Path, video_file_name: str | None = None) -> Path:
@@ -145,6 +181,13 @@ def main(argv: list[str] | None = None) -> None:
     tracked_frames = []
     raw_frames = []
 
+    features_partial, tracked_partial = _partial_paths(output_dir)
+    checkpoint_every = args.checkpoint_every if run_full_csv_export else 0
+    checkpointed_frames = 0
+    if checkpoint_every:
+        for stale in (features_partial, tracked_partial):
+            stale.unlink(missing_ok=True)
+
     capture = cv2.VideoCapture(str(video_path))
     if not capture.isOpened():
         raise RuntimeError(f"Unable to open video: {video_path}")
@@ -154,11 +197,71 @@ def main(argv: list[str] | None = None) -> None:
     paused = False
     step_frame = False
     frame_id = 0
+    started = time.perf_counter()
+
+    frames_to_process = total_frames if total_frames > 0 else None
+    if max_analyzed_frames is not None:
+        frames_to_process = (
+            max_analyzed_frames if frames_to_process is None else min(frames_to_process, max_analyzed_frames)
+        )
+    workers = 1 if run_live_preview else resolve_worker_count(args.workers, frames_to_process)
+    print(f"Detection processes: {workers}")
+
+    def record(detections: pd.DataFrame, tracked: pd.DataFrame) -> bool:
+        """Book-keeping after one frame. Returns False when the frame limit is reached."""
+        nonlocal frame_id, checkpointed_frames
+        if run_full_csv_export:
+            raw_frames.append(detections)
+            tracked_frames.append(tracked)
+
+        frame_id += 1
+
+        if checkpoint_every and frame_id % checkpoint_every == 0:
+            _append_checkpoint(features_partial, raw_frames[checkpointed_frames:])
+            _append_checkpoint(tracked_partial, tracked_frames[checkpointed_frames:])
+            checkpointed_frames = frame_id
+
+        if frame_id % 1000 == 0:
+            rate = frame_id / max(time.perf_counter() - started, 1e-9)
+            if analyzed_frames is not None:
+                remaining = max(analyzed_frames - frame_id, 0)
+                print(f"Processed {frame_id} frames; {remaining} frames remain (limit). [{rate:.0f} frames/s]")
+            elif total_frames > 0:
+                remaining = max(total_frames - frame_id, 0)
+                print(f"Processed {frame_id} frames; {remaining} frames remain. [{rate:.0f} frames/s]")
+            else:
+                print(f"Processed {frame_id} frames. [{rate:.0f} frames/s]")
+
+        if max_analyzed_frames is not None and frame_id >= max_analyzed_frames:
+            print(f"Reached max analyzed frames: {max_analyzed_frames}")
+            return False
+        return True
+
+    def read_frames():
+        """Decode the video in order, stopping at the frame limit."""
+        index = 0
+        while True:
+            success, frame = capture.read()
+            if not success:
+                return
+            yield index, frame
+            index += 1
+            if max_analyzed_frames is not None and index >= max_analyzed_frames:
+                return
 
     if run_live_preview:
         print("Controls: space=toggle pause/play, n=next frame when paused, q=quit")
+    elif workers > 1:
+        for _, detections in iter_detections_parallel(
+            read_frames(), config.detection, background_gray, workers
+        ):
+            record(detections, tracker.update(detections))
+    else:
+        for index, frame in read_frames():
+            detections = detector.detect_features(frame, index, background_gray)
+            record(detections, tracker.update(detections))
 
-    while True:
+    while run_live_preview:
         if not paused or step_frame:
             success, frame = capture.read()
             if not success:
@@ -166,10 +269,6 @@ def main(argv: list[str] | None = None) -> None:
 
             result = detector.detect(frame, frame_id, background_gray)
             tracked = tracker.update(result.detections)
-
-            if run_full_csv_export:
-                raw_frames.append(result.detections)
-                tracked_frames.append(tracked)
 
             if run_live_preview:
                 preview = make_preview_frame(
@@ -179,26 +278,10 @@ def main(argv: list[str] | None = None) -> None:
                 )
                 cv2.imshow("Droplet Live Preview", preview)
 
-            frame_id += 1
             step_frame = False
-
-            if frame_id % 1000 == 0:
-                if analyzed_frames is not None:
-                    remaining = max(analyzed_frames - frame_id, 0)
-                    print(f"Processed {frame_id} frames; {remaining} frames remain (limit).")
-                elif total_frames > 0:
-                    remaining = max(total_frames - frame_id, 0)
-                    print(f"Processed {frame_id} frames; {remaining} frames remain.")
-                else:
-                    print(f"Processed {frame_id} frames.")
-
-            if max_analyzed_frames is not None and frame_id >= max_analyzed_frames:
-                print(f"Reached max analyzed frames: {max_analyzed_frames}")
+            if not record(result.detections, tracked):
                 break
 
-        if not run_live_preview:
-            # No window exists, so there is no keyboard to poll (and headless OpenCV builds raise here).
-            continue
         delay = config.preview.video_playback_delay_ms if not paused else 0
         key = cv2.waitKey(delay) & 0xFF
         if key == ord("q"):
@@ -214,4 +297,6 @@ def main(argv: list[str] | None = None) -> None:
 
     if run_full_csv_export:
         save_detection_csvs(output_dir, raw_frames, tracked_frames)
+        for partial in (features_partial, tracked_partial):
+            partial.unlink(missing_ok=True)
         print(f"Saved all_frame_features.csv and tracked_features.csv to {output_dir}")
