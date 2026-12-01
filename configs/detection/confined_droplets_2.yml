@@ -1,0 +1,36 @@
+# Detection + tracking parameters for the "confined droplets 2" folder (experiment exp_0002).
+# Every value below equals the pipeline default in src/detection_tracking/configs/settings.py,
+# i.e. the settings that produced data/processed/2/tracked_features.csv. A folder with a different
+# droplet size gets its own copy of this file with tuned values.
+detection_tracking:
+  input:
+    raw_video_dir: "D:/Microfluidic loop projct/new loop experiments/confined droplets 2"
+    video_file_name: "2.avi"
+    max_analyzed_frames: null
+  output:
+    experiment_name: "2"
+    processed_dir: outputs/processed
+  background:
+    crop_bottom_px: 35
+    sample_every_n_frames: 20
+    max_background_frames: 200
+    method: percentile
+    percentile: 80
+  detection:
+    min_object_area: 100
+    crop_bottom_px: 35
+    background_threshold: 40
+    fill_holes: true
+    use_watershed_split: true
+    use_prefill_hole_markers: true
+    prefill_hole_marker_min_area: 15
+    prefill_hole_marker_max_area: 500
+    watershed_min_distance: 10
+    fallback_watershed_min_distance: 5
+    merged_area_ratio: 1.5
+    max_split_objects: 3
+  tracking:
+    max_assignment_distance: 25
+    max_missed: 10
+    assignment_prediction_weight: 1
+    max_assignment_speed_px_per_frame: 20

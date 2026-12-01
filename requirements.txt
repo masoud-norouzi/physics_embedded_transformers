@@ -8,3 +8,6 @@ scikit-fem
 meshio
 triangle
 shapely
+scikit-image
+scipy
+pyefd
